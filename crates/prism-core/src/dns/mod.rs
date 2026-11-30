@@ -321,6 +321,23 @@ impl Resolver {
         self.lookup_inner(host, true).await
     }
 
+    /// A real (never fake-IP) diagnostic answer, retaining the upstream RCODE
+    /// and TTL. A missing record, NXDOMAIN and transport failure are distinct.
+    pub async fn query_real(&self, host: &str, qtype: u16) -> io::Result<Vec<u8>> {
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        let query = wire::query(rand::random(), &name, qtype);
+        if qtype == wire::TYPE_AAAA && !self.ipv6 {
+            return wire::response(&query, wire::RCODE_NOERROR, &[]).ok_or_else(|| other("invalid DNS question"));
+        }
+        if let Some(ips) = self.hosts.get(&name) {
+            let answers: Vec<_> = ips.iter().filter(|ip| ip.is_ipv4() == (qtype == wire::TYPE_A)).map(|ip| (*ip, 10)).collect();
+            return wire::response(&query, wire::RCODE_NOERROR, &answers).ok_or_else(|| other("invalid DNS question"));
+        }
+        let (servers, tag) = self.servers_for(&name);
+        if tag == MAIN { self.exchange_main(&servers, tag, &name, qtype, &query).await }
+        else { self.exchange(&servers, tag, &name, qtype, &query).await }
+    }
+
     async fn lookup_inner(&self, host: &str, proxy: bool) -> io::Result<Vec<IpAddr>> {
         let name = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some(ips) = self.hosts.get(&name) {

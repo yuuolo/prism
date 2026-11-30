@@ -58,11 +58,15 @@ async fn target_and_bootstrap_are_separate_and_direct_selection_fails_closed() {
     assert_eq!(r.lookup_proxy("same.test").await.unwrap()[0].to_string(), "198.51.100.2");
     assert_eq!(*proxy_hits.lock().unwrap(), ["same.test"]);
     assert_eq!(*bootstrap_hits.lock().unwrap(), ["same.test"]);
+    let diagnostic = r.query_real("diagnostic.test", wire::TYPE_A).await.unwrap();
+    assert_eq!(wire::answers(&diagnostic).unwrap().0[0].0.to_string(), "192.0.2.7");
+    assert_eq!(*proxy_hits.lock().unwrap(), ["same.test", "diagnostic.test"]);
     group.select("DIRECT").unwrap();
+    assert!(r.query_real("diagnostic-blocked.test", wire::TYPE_A).await.is_err());
     let response = r.handle(&wire::query(42, "blocked.test", wire::TYPE_A)).await.unwrap();
     assert_eq!(wire::rcode(&response), wire::RCODE_SERVFAIL);
     assert_eq!(bootstrap_hits.lock().unwrap().len(), 1, "must not retry target DNS through bootstrap");
-    assert_eq!(proxy_hits.lock().unwrap().len(), 1);
+    assert_eq!(proxy_hits.lock().unwrap().len(), 2);
     task.abort();
 }
 

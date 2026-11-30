@@ -403,20 +403,28 @@ async fn dns_query(State(hub): St, Query(q): Query<HashMap<String, String>>) -> 
     let Some(name) = q.get("name").map(|n| n.trim_end_matches('.').to_string()).filter(|n| !n.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "name is required");
     };
-    let v6 = q.get("type").is_some_and(|t| t.eq_ignore_ascii_case("AAAA"));
-    let ips = match hub.core().dns.clone() {
-        Some(r) => r.lookup(&name).await,
-        None => crate::net::resolve(&name, 0).await.map(|a| a.into_iter().map(|s| s.ip()).collect()),
+    let qtype = match q.get("type").map(|t| t.to_ascii_uppercase()).as_deref() {
+        None | Some("A") | Some("1") => 1,
+        Some("AAAA") | Some("28") => 28,
+        _ => return err(StatusCode::BAD_REQUEST, "type must be A or AAAA"),
     };
-    let qtype = if v6 { 28 } else { 1 };
-    let answer: Vec<Value> = ips
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|ip| ip.is_ipv6() == v6)
-        .map(|ip| json!({ "name": format!("{name}."), "type": qtype, "TTL": 60, "data": ip.to_string() }))
-        .collect();
-    let status = if answer.is_empty() { 3 } else { 0 };
-    Json(json!({ "Status": status, "Question": [{ "name": format!("{name}."), "qtype": qtype, "qclass": 1 }], "Answer": answer })).into_response()
+    let result = match hub.core().dns.clone() {
+        Some(resolver) => resolver.query_real(&name, qtype).await.map(|packet| {
+            let code = crate::dns::wire::rcode(&packet);
+            let ips = crate::dns::wire::answers(&packet).map(|(ips, _)| ips).unwrap_or_default();
+            (code, ips)
+        }),
+        None => crate::net::resolve(&name, 0).await.map(|ips| (0, ips.into_iter().map(|a| (a.ip(), 60)).collect())),
+    };
+    let (status, ips, failed) = match result {
+        Ok((code, ips)) => (code, ips, false),
+        Err(_) => (crate::dns::wire::RCODE_SERVFAIL, Vec::new(), true),
+    };
+    let answer: Vec<Value> = ips.into_iter().filter(|(ip, _)| ip.is_ipv6() == (qtype == 28))
+        .map(|(ip, ttl)| json!({"name":format!("{name}."),"type":qtype,"TTL":ttl,"data":ip.to_string()})).collect();
+    let mut response = json!({ "Status": status, "Question": [{ "name": format!("{name}."), "qtype": qtype, "qclass": 1 }], "Answer": answer });
+    if failed { response["Error"] = json!("DNS resolution failed; this does not establish NXDOMAIN"); }
+    Json(response).into_response()
 }
 
 /// Streams `{"up":..,"down":..}` (bytes/s) once per second, like mihomo.

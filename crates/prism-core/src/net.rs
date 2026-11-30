@@ -189,16 +189,72 @@ pub async fn tcp_connect(host: &str, port: u16) -> io::Result<TcpStream> {
 pub async fn tcp_connect_proxy(host: &str, port: u16) -> io::Result<TcpStream> {
     connect_resolved(resolve_proxy(host, port).await?).await
 }
-async fn connect_resolved(mut addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
-    addrs.sort_by_key(|a| a.is_ipv6());
-    let mut last = None;
-    for a in addrs.into_iter().take(4) {
-        match connect_addr(a).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
+async fn connect_resolved(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    race_addresses(addrs, connect_addr).await
+}
+
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECT_ATTEMPTS: usize = 4;
+
+/// Prefer IPv4 as before, but reserve slots for both available families.
+/// Only addresses returned for this host participate; no alternate outbound,
+/// system DNS fallback or change to socket/interface protection is involved.
+fn connect_candidates(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::new();
+    let (v4, v6): (Vec<_>, Vec<_>) = addrs.into_iter().filter(|a| seen.insert(*a)).partition(SocketAddr::is_ipv4);
+    let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+    let mut ordered = Vec::new();
+    loop {
+        let before = ordered.len();
+        for family in [&mut v4, &mut v6] {
+            if ordered.len() < MAX_CONNECT_ATTEMPTS {
+                if let Some(addr) = family.next() { ordered.push(addr); }
+            }
+        }
+        if ordered.len() == before || ordered.len() == MAX_CONNECT_ATTEMPTS { return ordered; }
+    }
+}
+
+/// Stagger attempts rather than waiting for an OS SYN timeout before trying
+/// the next CDN address. Inspired by RFC 8305 section 5 (250 ms pacing).
+/// Futures stay owned here: a winner or caller cancellation drops all losers.
+async fn race_addresses<F, Fut, T>(addrs: Vec<SocketAddr>, connect: F) -> io::Result<T>
+where F: Fn(SocketAddr) -> Fut, Fut: std::future::Future<Output = io::Result<T>> {
+    use futures::{stream::FuturesUnordered, StreamExt};
+    let mut candidates = connect_candidates(addrs).into_iter().peekable();
+    let Some(first) = candidates.next() else { return Err(io::Error::new(io::ErrorKind::NotFound, "no address")); };
+    let launch = |addr| {
+        let future = connect(addr);
+        async move {
+            tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, future).await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP address attempt timed out"))?
+        }
+    };
+    let mut pending = FuturesUnordered::new();
+    pending.push(launch(first));
+    let mut next_at = tokio::time::Instant::now() + CONNECT_STAGGER;
+    loop {
+        tokio::select! {
+            result = pending.next(), if !pending.is_empty() => {
+                let error = match result.unwrap() {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => error,
+                };
+                if pending.is_empty() {
+                    if let Some(addr) = candidates.next() {
+                        // Immediate refusal is not a blackhole: advance now.
+                        pending.push(launch(addr));
+                        next_at = tokio::time::Instant::now() + CONNECT_STAGGER;
+                    } else { return Err(error); }
+                }
+            }
+            _ = tokio::time::sleep_until(next_at), if candidates.peek().is_some() => {
+                pending.push(launch(candidates.next().unwrap()));
+                next_at = tokio::time::Instant::now() + CONNECT_STAGGER;
+            }
         }
     }
-    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
 }
 
 /// UDP socket for talking to `peer`, pinned like the TCP sockets.
@@ -212,6 +268,89 @@ pub async fn udp_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
         pin(raw(&s), peer.is_ipv6(), index)?;
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    fn addr(n: u16) -> SocketAddr { SocketAddr::from(([127, 0, 0, 1], n)) }
+    struct Cancelled(Arc<AtomicUsize>);
+    impl Drop for Cancelled { fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); } }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blackholed_first_address_does_not_block_another_cdn_address() {
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let winner = race_addresses(vec![addr(1), addr(2)], |address| {
+            let cancelled = cancelled.clone();
+            async move {
+                if address.port() == 1 {
+                    let _guard = Cancelled(cancelled);
+                    std::future::pending::<()>().await;
+                }
+                Ok(address)
+            }
+        }).await.unwrap();
+        assert_eq!(winner, addr(2));
+        assert!(started.elapsed() >= CONNECT_STAGGER && started.elapsed() < Duration::from_secs(1));
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1, "losing connect future must be cancelled on success");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn refusal_advances_immediately_and_success_does_not_start_extra_connections() {
+        let starts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let winner = race_addresses(vec![addr(1), addr(2), addr(3)], |address| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if address.port() == 1 { Err(io::Error::new(io::ErrorKind::ConnectionRefused, "injected refusal")) }
+                else { Ok(address) }
+            }
+        }).await.unwrap();
+        assert_eq!(winner, addr(2)); assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn all_blackholes_and_caller_cancellation_are_bounded_without_background_tasks() {
+        let starts = AtomicUsize::new(0);
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let connect = |_: SocketAddr| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            let cancelled = cancelled.clone();
+            async move { let _guard = Cancelled(cancelled); std::future::pending::<io::Result<()>>().await }
+        };
+        let error = race_addresses((1..=8).map(addr).collect(), &connect).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(starts.load(Ordering::SeqCst), MAX_CONNECT_ATTEMPTS);
+        assert_eq!(cancelled.load(Ordering::SeqCst), MAX_CONNECT_ATTEMPTS);
+        assert!(started.elapsed() <= Duration::from_secs(6));
+        let timeout = tokio::time::timeout(Duration::from_millis(100), race_addresses(vec![addr(9),addr(10)], &connect)).await;
+        assert!(timeout.is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), MAX_CONNECT_ATTEMPTS + 1);
+        assert_eq!(cancelled.load(Ordering::SeqCst), MAX_CONNECT_ATTEMPTS + 1);
+    }
+    #[test]
+    fn candidate_budget_deduplicates_and_keeps_both_available_families() {
+        let v6: SocketAddr = "[::1]:80".parse().unwrap();
+        let chosen = connect_candidates(vec![v6, addr(1), addr(1), addr(2), addr(3), addr(4)]);
+        assert!(chosen[0].is_ipv4()); assert!(chosen.contains(&v6));
+        assert_eq!(chosen.len(), MAX_CONNECT_ATTEMPTS);
+        assert_eq!(chosen.iter().collect::<std::collections::HashSet<_>>().len(), chosen.len());
+    }
+    #[tokio::test]
+    async fn real_loopback_socket_connects_after_an_immediate_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let stream = race_addresses(vec![addr(0), target], TcpStream::connect).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), target);
+        assert!(tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().is_ok());
+    }
+    #[tokio::test]
+    async fn empty_answer_is_not_an_attempt_to_connect_elsewhere() {
+        let error = race_addresses(Vec::new(), |_| async { Err::<(), _>(io::Error::other("unexpected dial")) }).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 }
 
 #[cfg(test)]

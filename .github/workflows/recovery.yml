@@ -34,7 +34,7 @@ jobs:
       - name: Build core and service fixtures
         run: cargo build -p prism-core -p prism-service --locked
       - name: Critical task and protocol recovery tests
-        run: cargo test -p prism-core --lib --test tun_health --test network_recovery --test anytls_wire --locked
+        run: cargo test -p prism-core --lib --test tun_health --test network_recovery --test anytls_wire --test dns_query_api --test dns_privacy_routing --locked
       - name: Independent service recovery tests
         run: cargo test -p prism-service --lib --test pipe --locked
       - name: Desktop recovery and persistence tests
