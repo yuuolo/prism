@@ -283,6 +283,7 @@ export function installDevMock() {
       settings.kill_switch = !!a.enable;
     },
     release_kill_switch: () => {},
+    kill_switch_rescue: () => {},
     set_kill_switch_apps: (a) => { settings.kill_switch_apps = a.paths as string[]; },
     set_real_ip_rules: (a) => {
       settings.real_ip_rules = a.rules as RealIpRule[];

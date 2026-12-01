@@ -339,8 +339,16 @@ function TunServiceCard() {
 {!mac && <><div>
             {t("开启 TUN 时，只允许流量经 TUN、本机和局域网通过。内核崩溃后继续拦截，流量不会变成直连。")}{" "}
             {t("内核故障时保持互联网阻断；已配置的应用及组网例外按各自规则放行。停止内核或退出 Prism 会解除保护。")}
+          </div></>}
+{mac && <><div>
+            {t("断网保护：开启 TUN 时，只允许流量经 TUN、本机和这台 Mac 所在的局域网通过，发往路由器等 TUN 以外的 DNS 也会被拦截。内核崩溃后继续拦截，流量不会变成直连。")}
+          </div><div>
+            {t("TUN 服务崩溃后也继续拦截，重启电脑后自动解除；服务没有响应时，Prism 会提示重启服务或解除拦截（需要输入登录密码）。停止内核或退出 Prism 会解除保护。")}
+          </div><div>
+            {t("暂不支持应用例外。开启后 Tailscale、互联网共享和桥接模式的虚拟机无法联网。")}{" "}
+            {t("手动解除：在终端执行 sudo pfctl -a com.apple/100.PrismKillSwitch -F all")}
           </div></>}</Help>
-      {!mac && (
+      {(
         <div style={{ marginTop: 14 }}>
           <div className="row wrap">
             <button
@@ -355,7 +363,7 @@ function TunServiceCard() {
             {st !== "running" && <span className="tag">{t("需要先安装 TUN 服务。")}</span>}
             {st === "running" && snap.settings.kill_switch && !snap.settings.tun && <span className="tag">{t("需要先开启 TUN 模式才会生效。")}</span>}
           </div>
-          <KillSwitchApps />
+          {!mac && <KillSwitchApps />}
 
         </div>
       )}

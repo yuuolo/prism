@@ -76,10 +76,15 @@ pub fn sh_quote(s: &str) -> String {
 /// and waits for it. `args` is already shell-quoted. Err if the user
 /// cancelled; Ok(exit code) otherwise.
 pub fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
+    run_elevated_with(exe, args, "Prism 需要管理员权限来安装 TUN 服务。")
+}
+
+/// [`run_elevated`] with its own prompt text (no quotes or backslashes).
+pub fn run_elevated_with(exe: &Path, args: &str, prompt: &str) -> Result<u32> {
     let cmd = format!("{} {args}", sh_quote(&exe.to_string_lossy()));
     // AppleScript string: backslashes and quotes escaped.
     let script = format!(
-        "do shell script \"{}\" with prompt \"Prism 需要管理员权限来安装 TUN 服务。\" with administrator privileges",
+        "do shell script \"{}\" with prompt \"{prompt}\" with administrator privileges",
         cmd.replace('\\', "\\\\").replace('"', "\\\"")
     );
     let out = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output().context("run osascript")?;
@@ -93,6 +98,16 @@ pub fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
     // "… (N)" at the end carries the command's exit status.
     let code = err.trim().rsplit_once('(').and_then(|(_, c)| c.trim_end_matches(')').parse().ok()).unwrap_or(1);
     Ok(code)
+}
+
+/// Lifts the kill switch without the service (it may be the broken part):
+/// pf's own tool flushes the anchor and releases the recorded reference.
+pub fn release_kill_switch_script() -> String {
+    let file = sh_quote(&Layout::system().kill_switch_file().to_string_lossy());
+    format!(
+        "/sbin/pfctl -a {anchor} -F all; t=$(/usr/bin/sed -n 's/.*\"token\":\"\\([0-9]*\\)\".*/\\1/p' {file} 2>/dev/null); [ -n \"$t\" ] && /sbin/pfctl -X \"$t\"; /bin/rm -f {file}; exit 0",
+        anchor = crate::killswitch::ANCHOR
+    )
 }
 
 /// The current user's uid, as the owner the daemon admits.

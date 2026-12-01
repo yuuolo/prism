@@ -24,6 +24,9 @@ pub mod recovery;
 
 #[cfg(windows)]
 pub mod killswitch;
+#[cfg(target_os = "macos")]
+#[path = "killswitch_mac.rs"]
+pub mod killswitch;
 #[cfg(windows)]
 pub mod tailguard;
 
@@ -101,6 +104,10 @@ impl Layout {
     }
     pub fn log_file(&self) -> PathBuf {
         self.data.join("service.log")
+    }
+    /// macOS: present while the kill switch is on (see `killswitch_mac.rs`).
+    pub fn kill_switch_file(&self) -> PathBuf {
+        self.data.join("killswitch.json")
     }
 }
 
@@ -196,6 +203,13 @@ pub struct Status {
     /// The kill switch is on (blocking everything if `running` is false).
     #[serde(default)]
     pub kill_switch: bool,
+    /// This service can run the kill switch (macOS needs a recent service).
+    #[serde(default)]
+    pub kill_switch_supported: bool,
+    /// macOS: the kill switch is on but can't be kept intact (pf was
+    /// replaced or turned off by other software, or the rules won't load).
+    #[serde(default)]
+    pub kill_switch_error: Option<String>,
     #[serde(default)]
     pub kill_switch_apps_supported: bool,
     #[serde(default)]

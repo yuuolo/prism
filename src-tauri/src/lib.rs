@@ -107,6 +107,11 @@ struct Snapshot {
     platform: &'static str,
     /// The core is gone and the kill switch is holding the network.
     kill_switch_blocking: bool,
+    /// macOS: the kill switch is on but the service can't keep it intact.
+    kill_switch_error: Option<String>,
+    /// macOS: the kill switch is set but the service isn't answering, so it
+    /// may be blocking with nothing to lift it; offer restart / release.
+    kill_switch_rescue: bool,
     uptime_secs: u64,
     recovery: watchdog::Status,
     service_recovery: Option<prism_service::recovery::Status>,
@@ -114,7 +119,7 @@ struct Snapshot {
 
 /// Asks the service whatever the setting says now: a block outlives the setting.
 async fn kill_switch_blocking() -> bool {
-    cfg!(windows) && tunsvc::state() == tunsvc::State::Running && tunsvc::status().await.is_ok_and(|s| s.kill_switch && !s.running)
+    tunsvc::KILL_SWITCH_PLATFORM && tunsvc::state() == tunsvc::State::Running && tunsvc::status().await.is_ok_and(|s| s.kill_switch && !s.running)
 }
 
 #[tauri::command]
@@ -128,9 +133,10 @@ async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Res<Snapshot> {
     let path = |k| core::core_binary(&st.store, &s, k);
     let running = st.core.running().await;
     let blocking = kill_switch_blocking().await;
-    let service_recovery = if tunsvc::state() == tunsvc::State::Running {
-        tunsvc::status().await.ok().filter(|s| s.recovery_supported).map(|s| s.recovery)
-    } else { None };
+    let service = if tunsvc::state() == tunsvc::State::Running { tunsvc::status().await.ok() } else { None };
+    let kill_switch_error = service.as_ref().and_then(|s| s.kill_switch_error.clone());
+    let service_recovery = service.filter(|s| s.recovery_supported).map(|s| s.recovery);
+    let kill_switch_rescue = cfg!(target_os = "macos") && s.tun && s.kill_switch && tunsvc::state() == tunsvc::State::Stopped;
     static LAST_BLOCKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if blocking && !LAST_BLOCKING.swap(blocking, std::sync::atomic::Ordering::Relaxed) {
         st.core.push_log(&app, "[prism] 断网保护已触发：内核已退出，网络被拦截".into());
@@ -157,6 +163,8 @@ async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Res<Snapshot> {
         tun_service: tunsvc::state(),
         platform: std::env::consts::OS,
         kill_switch_blocking: blocking,
+        kill_switch_error,
+        kill_switch_rescue,
         uptime_secs: if running.is_some() { st.core.uptime_secs() } else { 0 },
         recovery: st.recovery_status.lock().unwrap().clone(),
         service_recovery,
@@ -848,10 +856,11 @@ async fn start(app: &AppHandle, st: &AppState) -> Res<()> {
 
 async fn start_locked(app: &AppHandle, st: &AppState) -> Res<()> {
     let s = st.settings();
-    if s.tun && s.kill_switch && (!cfg!(windows) || tunsvc::state() != tunsvc::State::Running) {
+    if s.tun && s.kill_switch && (!tunsvc::KILL_SWITCH_PLATFORM || tunsvc::state() != tunsvc::State::Running) {
         return Err(tunsvc::NEED_UPDATE.into());
     }
     if s.tailscale_bypass && s.kill_switch && s.tun {
+        if cfg!(target_os = "macos") { return Err(tunsvc::KILL_SWITCH_TAILSCALE.into()); }
         if !cfg!(windows) || tunsvc::state()!=tunsvc::State::Running { return Err(tunsvc::NEED_UPDATE.into()); }
         if !tunsvc::status().await.map_err(e)?.tailscale_supported {return Err(tunsvc::NEED_UPDATE.into());}
     }
@@ -1185,8 +1194,12 @@ async fn set_route_rules(app: AppHandle, st: State<'_, AppState>, mut rules: Vec
 #[tauri::command]
 async fn set_kill_switch(app: AppHandle, st: State<'_, AppState>, enable: bool) -> Res<()> {
 
-    if enable && (!cfg!(windows) || tunsvc::state() != tunsvc::State::Running) {
+    if enable && (!tunsvc::KILL_SWITCH_PLATFORM || tunsvc::state() != tunsvc::State::Running) {
         return Err("断网保护需要 TUN 服务，请先在设置页安装".into());
+    }
+    if enable && cfg!(target_os = "macos") {
+        if st.settings().tailscale_bypass { return Err(tunsvc::KILL_SWITCH_TAILSCALE.into()); }
+        if !tunsvc::status().await.map_err(e)?.kill_switch_supported { return Err(tunsvc::NEED_UPDATE.into()); }
     }
     let was = st.settings().kill_switch;
     st.update(|s| s.kill_switch = enable)?;
@@ -1199,6 +1212,37 @@ async fn set_kill_switch(app: AppHandle, st: State<'_, AppState>, enable: bool) 
         tunsvc::stop().await.map_err(e)?;
     }
     Ok(())
+}
+
+/// macOS, when the service is down or stuck: "restart" it, or "release"
+/// the kill switch with pf directly. Both ask for the administrator password.
+#[tauri::command]
+async fn kill_switch_rescue(app: AppHandle, st: State<'_, AppState>, action: String) -> Res<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use prism_service::client::{run_elevated_with, sh_quote};
+        let (exe, args, prompt, done) = match action.as_str() {
+            "restart" => ("/bin/launchctl", format!("kickstart -k system/{}", prism_service::LAUNCHD_LABEL), "Prism 需要管理员权限来重启 TUN 服务。", "TUN 服务已重启"),
+            "release" => ("/bin/sh", format!("-c {}", sh_quote(&prism_service::client::release_kill_switch_script())), "Prism 需要管理员权限来解除断网保护。", "断网保护已解除"),
+            _ => return Err("unknown action".into()),
+        };
+        let code = tokio::task::spawn_blocking(move || run_elevated_with(std::path::Path::new(exe), &args, prompt)).await.map_err(e)?.map_err(e)?;
+        if code != 0 {
+            return Err(format!("操作失败（代码 {code}）"));
+        }
+        if action == "release" {
+            // The service would put the rules back when it next starts.
+            st.update(|s| s.kill_switch = false)?;
+        }
+        st.core.push_log(&app, format!("[prism] {done}"));
+        let _ = app.emit("core-changed", ());
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, st, action);
+        Err("只在 macOS 上需要".into())
+    }
 }
 
 /// Apply app-specific firewall permits without restarting the proxy core.
@@ -1769,6 +1813,7 @@ pub fn run() {
             set_kill_switch,
             set_kill_switch_apps,
             release_kill_switch,
+            kill_switch_rescue,
             set_profile_interval,
             set_autostart,
             set_clash_links,

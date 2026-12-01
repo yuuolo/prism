@@ -18,6 +18,12 @@ pub use prism_service::client::State;
 /// Error prefix the UI recognises to offer refreshing the service's cores.
 pub const NEED_UPDATE: &str = "NEED_SERVICE_UPDATE: TUN 服务中的内核与当前版本不一致，需要更新服务";
 
+/// macOS: pf lets only Prism's utun and the cores out, so Tailscale can't run.
+pub const KILL_SWITCH_TAILSCALE: &str = "macOS 上的断网保护目前不支持 Tailscale：开启断网保护后 Tailscale 无法联网，请先在 Tailscale 页关闭「Prism TUN 组网直连」，或关闭断网保护";
+
+/// The kill switch is available on this platform at all.
+pub const KILL_SWITCH_PLATFORM: bool = cfg!(any(windows, target_os = "macos"));
+
 pub fn kind_name(k: CoreKind) -> &'static str {
     match k {
         CoreKind::Prism => "prism",
@@ -177,6 +183,8 @@ pub async fn start(store: &Store, s: &Settings, config: String) -> Result<()> {
     let kill_switch = s.kill_switch && s.tun;
     let apps = if cfg!(windows) { s.kill_switch_apps.clone() } else { Vec::new() };
     if !apps.is_empty() && !st.kill_switch_apps_supported { bail!(NEED_UPDATE); }
+    if kill_switch && cfg!(target_os = "macos") && !st.kill_switch_supported { bail!(NEED_UPDATE); }
+    if kill_switch && s.tailscale_bypass && cfg!(target_os = "macos") { bail!(KILL_SWITCH_TAILSCALE); }
     if kill_switch && s.tailscale_bypass && !st.tailscale_supported {bail!(NEED_UPDATE);}
     let r = call(&Request::Start { core: kind_name(s.core).into(), config, files, kill_switch, tailscale: s.tailscale_bypass && s.core == CoreKind::Prism, kill_switch_apps: apps, recovery: s.recovery.enabled && s.core == CoreKind::Prism }).await?;
     // A service from before the kill switch ignores the request.

@@ -151,6 +151,19 @@ pub fn set_resolver(r: Option<Arc<crate::dns::Resolver>>) {
     *RESOLVER.write().unwrap() = r;
 }
 
+tokio::task_local! {
+    /// The DNS module of the core being built, before it is installed.
+    static BUILDING: Arc<crate::dns::Resolver>;
+}
+
+/// Runs a core build with its DNS module available to name resolution.
+pub async fn with_build_resolver<F: std::future::Future>(resolver: Option<Arc<crate::dns::Resolver>>, build: F) -> F::Output {
+    match resolver {
+        Some(r) => BUILDING.scope(r, build).await,
+        None => build.await,
+    }
+}
+
 /// Resolves `host` with the configured DNS module. TUN never falls back
 /// to system resolution if its resolver becomes unavailable.
 pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -168,6 +181,17 @@ async fn resolve_inner(host: &str, port: u16, proxy: bool) -> io::Result<Vec<Soc
     if let Some(r) = resolver {
         let ips = if proxy { r.lookup_proxy(h).await? } else { r.lookup(h).await? };
         return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+    }
+    // A core still being built (provider downloads at startup): its own DNS
+    // module first. Under a kill switch the system resolver can't get out.
+    // Bounded, so an unreachable upstream doesn't hold up a start that the
+    // system resolver could serve.
+    if let Ok(r) = BUILDING.try_with(|r| r.clone()) {
+        let lookup = async { if proxy { r.lookup_proxy(h).await } else { r.lookup(h).await } };
+        match tokio::time::timeout(Duration::from_secs(4), lookup).await {
+            Ok(Ok(ips)) if !ips.is_empty() => return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()),
+            _ => {}
+        }
     }
     if bind_interface() != 0 || cfg!(target_os = "android") {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "DNS REJECT: TUN resolver unavailable; system DNS fallback refused"));

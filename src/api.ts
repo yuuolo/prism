@@ -172,6 +172,10 @@ export interface Snapshot {
   tun_service: "missing" | "stopped" | "running";
   /** The core is gone and the kill switch is holding the network. */
   kill_switch_blocking: boolean;
+  /** macOS: the kill switch is on but the service can't keep it intact. */
+  kill_switch_error?: string | null;
+  /** macOS: the kill switch is set but the TUN service isn't answering. */
+  kill_switch_rescue?: boolean;
   uptime_secs: number;
   recovery: RecoveryStatus;
   service_recovery?: { enabled: boolean; phase: string; restarts: number; last_exit_pid?: number; last_exit_code?: number } | null;
@@ -357,6 +361,8 @@ export const api = {
   setKillSwitch: (enable: boolean) => invoke<void>("set_kill_switch", { enable }),
   setKillSwitchApps: (paths: string[]) => invoke<void>("set_kill_switch_apps", { paths }),
   releaseKillSwitch: () => invoke<void>("release_kill_switch"),
+  /** macOS, service down: "restart" it or "release" the kill switch (administrator password). */
+  killSwitchRescue: (action: "restart" | "release") => invoke<void>("kill_switch_rescue", { action }),
   geoLocate: (hosts: string[]) => invoke<Record<string, string | null>>("geo_locate", { hosts }),
   nodeServers: () => invoke<Record<string, string>>("node_servers"),
   speedTest: (names: string[], url: string, seconds: number) => invoke<SpeedProgress[]>("speed_test", { names, url, seconds }),

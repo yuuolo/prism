@@ -78,6 +78,23 @@ function Shell() {
         </div>
       </aside>
       <main className="main">
+        {snap?.kill_switch_rescue && (
+          <div className="notice row wrap" style={{ color: "var(--bad)" }}>
+            <b>{t("TUN 服务没有响应，断网保护可能仍在拦截网络。")}</b>
+            <span className="spacer" />
+            <button className="btn sm" onClick={() => run(() => api.killSwitchRescue("restart"), t("TUN 服务已重启"))}>
+              {t("重启服务")}
+            </button>
+            <button className="btn sm danger" onClick={() => run(() => api.killSwitchRescue("release"), t("已解除拦截"))}>
+              {t("解除拦截")}
+            </button>
+          </div>
+        )}
+        {snap?.kill_switch_error && (
+          <div className="notice row wrap" style={{ color: "var(--bad)" }}>
+            <b>{t("断网保护异常：{error}", { error: snap.kill_switch_error })}</b>
+          </div>
+        )}
         {snap?.kill_switch_blocking && (
           <div className="notice row wrap" style={{ color: "var(--bad)" }}>
             <b>{t("断网保护已生效：内核已退出，网络被拦截。")}</b>

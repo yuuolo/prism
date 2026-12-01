@@ -113,6 +113,8 @@ mod mac {
         }
 
         stop_daemon();
+        // The group the cores run with, so the kill switch can let them out.
+        killswitch::ensure_group().context("create the core group")?;
         // Program folder: root-owned, others may only read and run.
         std::fs::create_dir_all(layout.cores_dir())?;
         for dir in [&layout.program, &layout.cores_dir()] {
@@ -151,6 +153,13 @@ mod mac {
             bail!("uninstall needs root");
         }
         stop_daemon();
+        // The daemon lifts the kill switch when it stops; make sure, since
+        // nothing would be left to lift it later.
+        killswitch::clear(&Layout::system().kill_switch_file());
+        if !killswitch::anchor_empty() {
+            bail!("断网保护规则未能清除，卸载已中止。请手动执行：{}", killswitch::manual_recovery());
+        }
+        killswitch::delete_group();
         let _ = std::fs::remove_file(LAUNCHD_PLIST);
         let _ = std::fs::remove_file(PIPE);
         let _ = std::fs::remove_dir_all(prism_service::program_dir());

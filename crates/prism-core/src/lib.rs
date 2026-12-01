@@ -88,7 +88,24 @@ fn regex_opt(pattern: &Option<String>, what: &str, warnings: &mut Vec<String>) -
 
 /// Builds outbounds, groups, DNS and rules from a profile, loading providers
 /// (downloads happen here). `home` holds geodata and provider files.
-pub async fn build(mut profile: Profile, home: &Path, env: &BuildEnv) -> Result<Core> {
+pub async fn build(profile: Profile, home: &Path, env: &BuildEnv) -> Result<Core> {
+    // The DNS module comes first so that provider downloads already use it
+    // (see `net::with_build_resolver`); groups reach it through `cell` later.
+    let cell: outbound::RegistryCell = Arc::new(OnceLock::new());
+    let (resolver, dns_warnings) = dns::build(&profile.dns, &profile.hosts, home, cell.clone(), &env.fake_pool);
+    // Boxed: the build future is large, and Windows' 1 MB main-thread stack
+    // overflows in debug builds when it is nested on the stack.
+    net::with_build_resolver(resolver.clone(), Box::pin(build_with(profile, home, env, cell, resolver, dns_warnings))).await
+}
+
+async fn build_with(
+    mut profile: Profile,
+    home: &Path,
+    env: &BuildEnv,
+    cell: outbound::RegistryCell,
+    resolver: Option<Arc<dns::Resolver>>,
+    mut dns_warnings: Vec<String>,
+) -> Result<Core> {
     let mut warnings = std::mem::take(&mut profile.warnings);
     let shutdown = CancellationToken::new();
 
@@ -169,7 +186,6 @@ pub async fn build(mut profile: Profile, home: &Path, env: &BuildEnv) -> Result<
     }
 
     // ---- protocol outbounds; drop the ones prism-core can't speak
-    let cell: outbound::RegistryCell = Arc::new(OnceLock::new());
     let mut configs = HashMap::new();
     let mut map: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
     let mut order = Vec::new();
@@ -304,7 +320,6 @@ pub async fn build(mut profile: Profile, home: &Path, env: &BuildEnv) -> Result<
     }
 
     // ---- DNS + rules
-    let (resolver, mut dns_warnings) = dns::build(&profile.dns, &profile.hosts, home, cell.clone(), &env.fake_pool);
     warnings.append(&mut dns_warnings);
     let (router, mut rule_warnings) = rules::Router::build(&profile.rules, home, &rule_sets);
     warnings.append(&mut rule_warnings);

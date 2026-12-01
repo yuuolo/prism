@@ -44,8 +44,11 @@ struct State {
     clock: std::time::Instant,
     incident_sequence: std::sync::atomic::AtomicU64,
     kill_switch_apps: Mutex<Vec<String>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     kill_switch: Mutex<Option<crate::killswitch::KillSwitch>>,
+    /// macOS: the rules a crashed service left could not be taken over.
+    #[cfg(target_os = "macos")]
+    kill_switch_error: Mutex<Option<String>>,
     #[cfg(windows)]
     tail: Mutex<crate::tailguard::Control>,
     #[cfg(windows)]
@@ -89,10 +92,36 @@ impl State {
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    /// The cores are let out by their group, so no paths and no app exceptions.
+    #[cfg(target_os = "macos")]
+    fn set_kill_switch(&self, on: bool) -> Result<()> {
+        let file = self.layout.kill_switch_file();
+        let mut ks = self.kill_switch.lock().unwrap();
+        match (on, ks.is_some()) {
+            (true, false) => {
+                *ks = Some(crate::killswitch::KillSwitch::enable(&file).context("启用断网保护失败")?);
+                *self.kill_switch_error.lock().unwrap() = None;
+                push_log(&self.logs, "[service] 断网保护已启用".into());
+            }
+            (false, true) => {
+                *ks = None;
+                anyhow::ensure!(crate::killswitch::anchor_empty(), "断网保护规则未能清除，请手动执行：{}", crate::killswitch::manual_recovery());
+                push_log(&self.logs, "[service] 断网保护已解除".into());
+            }
+            // Rules a crashed service left and couldn't take over go too.
+            (false, false) if self.kill_switch_error.lock().unwrap().take().is_some() || !crate::killswitch::anchor_empty() => {
+                crate::killswitch::clear(&file);
+                push_log(&self.logs, "[service] 断网保护已解除".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn set_kill_switch(&self, on: bool) -> Result<()> {
         if on {
-            bail!("断网保护目前只支持 Windows");
+            bail!("断网保护目前只支持 Windows 和 macOS");
         }
         Ok(())
     }
@@ -102,9 +131,25 @@ impl State {
         self.kill_switch.lock().unwrap().is_some()
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn kill_switch_on(&self) -> bool {
+        self.kill_switch.lock().unwrap().is_some() || self.kill_switch_error.lock().unwrap().is_some()
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn kill_switch_on(&self) -> bool {
         false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kill_switch_error(&self) -> Option<String> {
+        let ks = self.kill_switch.lock().unwrap().as_ref().and_then(|k| k.error());
+        ks.or_else(|| self.kill_switch_error.lock().unwrap().clone())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn kill_switch_error(&self) -> Option<String> {
+        None
     }
 
     fn set_apps(&self, paths: &[String]) -> Result<()> {
@@ -203,6 +248,8 @@ impl State {
             version: env!("CARGO_PKG_VERSION").into(),
             wintun: self.hash(&self.layout.wintun()),
             kill_switch: self.kill_switch_on(),
+            kill_switch_supported: cfg!(any(windows, target_os = "macos")),
+            kill_switch_error: self.kill_switch_error(),
             recovery_supported: true,
             recovery: self.supervisor.lock().unwrap().status.clone(),
             kill_switch_apps_supported: cfg!(windows),
@@ -319,7 +366,14 @@ impl State {
             cmd.arg("-f").arg(&cfg).arg("-d").arg(&run);
         }
         cmd.current_dir(&run).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // Still root (utun, routes), but with the group the kill switch lets out.
+        #[cfg(target_os = "macos")]
+        if let Some(gid) = crate::killswitch::core_gid() {
+            cmd.gid(gid);
+        }
         let mut child = cmd.spawn().with_context(|| format!("start {}", bin.display()))?;
+        #[cfg(target_os = "macos")]
+        let _ = std::fs::write(run.join("core.pid"), child.id().unwrap_or(0).to_string());
         push_log(&self.logs, format!("[service] 以系统服务启动 {kind} 内核（pid {}）", child.id().unwrap_or(0)));
         for out in [
             child.stdout.take().map(|o| Box::new(o) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -488,8 +542,10 @@ fn load_state(layout: Layout) -> Result<Arc<State>> {
         lifecycle: Default::default(), supervisor: Default::default(),
         clock: std::time::Instant::now(), incident_sequence: Default::default(),
         kill_switch_apps: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         kill_switch: Default::default(),
+        #[cfg(target_os = "macos")]
+        kill_switch_error: Default::default(),
         #[cfg(windows)] tail: Default::default(),
         #[cfg(windows)] tail_identity: Default::default(),
         #[cfg(windows)] tail_refresh: Default::default(),
@@ -544,6 +600,43 @@ fn supervise(state: &Arc<State>, mut stop: tokio::sync::watch::Receiver<bool>) {
             st.capture_incident();
             if let Err(error) = st.recover().await {
                 if st.supervisor.lock().unwrap().status.phase == "failed" { push_log(&st.logs, format!("[service] 自动恢复失败：{error:#}")); }
+            }
+        }
+    });
+}
+
+/// A core a killed service left running (`kill_on_drop` needs a live parent).
+#[cfg(target_os = "macos")]
+fn kill_orphan_core(layout: &Layout) {
+    let file = layout.run_dir().join("core.pid");
+    let pid = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1);
+    if let Some(pid) = pid {
+        if process_image(pid as u32).is_some_and(|img| img.starts_with(layout.cores_dir())) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            log(layout, &format!("stopped orphaned core {pid}"));
+        }
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// Follows interface changes every second and checks pf every five.
+#[cfg(target_os = "macos")]
+fn watch_kill_switch(state: &Arc<State>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        for n in 1u64.. {
+            tokio::select! { _ = stop.changed() => break, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+            let Some(st) = weak.upgrade() else { break };
+            let checked = tokio::task::spawn_blocking(move || {
+                let change = st.kill_switch.lock().unwrap().as_mut().and_then(|k| k.tick(n % 5 == 0));
+                (st, change)
+            })
+            .await;
+            if let Ok((st, Some(change))) = checked {
+                push_log(&st.logs, match change {
+                    Some(e) => format!("[service] 断网保护异常：{e}"),
+                    None => "[service] 断网保护已恢复正常".into(),
+                });
             }
         }
     });
@@ -605,6 +698,24 @@ pub async fn serve(layout: Layout, mut stop: tokio::sync::watch::Receiver<bool>)
     use std::os::unix::fs::PermissionsExt;
     let path = layout.pipe.clone();
     let state = load_state(layout)?;
+    #[cfg(target_os = "macos")]
+    {
+        // Before anything else: a crash must not leave a gap or stale rules.
+        kill_orphan_core(&state.layout);
+        match crate::killswitch::restore(&state.layout.kill_switch_file()) {
+            Ok(Some(ks)) => {
+                *state.kill_switch.lock().unwrap() = Some(ks);
+                push_log(&state.logs, "[service] 服务重新启动，断网保护继续生效".into());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!("服务重新启动后未能接管断网保护规则（仍在拦截）：{e:#}");
+                log(&state.layout, &msg);
+                *state.kill_switch_error.lock().unwrap() = Some(msg);
+            }
+        }
+        watch_kill_switch(&state, stop.clone());
+    }
     supervise(&state, stop.clone());
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path).with_context(|| format!("listen on {path}"))?;

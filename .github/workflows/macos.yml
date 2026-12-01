@@ -40,6 +40,11 @@ jobs:
           cargo build --release -p prism-core
           bash scripts/ci/mac-tun-test.sh "$PWD/target/release/prism-core"
 
+      - name: Kill switch lifecycle (root)
+        run: |
+          cargo build --release -p prism-service --bins --example svc_client
+          bash scripts/ci/mac-killswitch-test.sh "$PWD/target/release/prism-service" "$PWD/target/release/prism-core" "$PWD/target/release/examples/svc_client"
+
       - name: Unit tests
         if: ${{ !cancelled() }}
         run: |
